@@ -3,7 +3,7 @@
 Формат — [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/), версии — [SemVer](https://semver.org/lang/ru/).
 Заметки к выпуску на GitHub берутся из раздела версии.
 
-## [Невыпущенная]
+## [0.4.1] — 2026-12-12
 
 ### Сервер
 
