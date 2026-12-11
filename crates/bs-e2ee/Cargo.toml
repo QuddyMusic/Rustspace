@@ -16,7 +16,7 @@ hkdf = "0.12"
 rand = "0.9"
 sha2 = "0.10"
 thiserror = { workspace = true }
-x25519-dalek = { version = "2", features = ["static_secrets", "zeroize"] }
+x25519-dalek = { version = "3", features = ["static_secrets", "zeroize"] }
 zeroize = { workspace = true }
 
 # Веб-версия: случайные числа из crypto.getRandomValues браузера.
