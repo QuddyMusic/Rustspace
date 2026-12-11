@@ -28,14 +28,14 @@ const IDLE: Duration = Duration::from_mins(5);
 /// Будит переносчиков: появился новый чат для переноса.
 static WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
-/// Страница истории той стороны.
-pub(super) struct HistoryPage {
-    /// Ещё не перенесённые сообщения, от старых к новым.
-    pub(super) messages: Vec<super::Remote>,
+/// Итог страницы истории той стороны.
+pub(super) struct HistoryTail {
     /// Номер самого старого сообщения страницы (для следующей).
     pub(super) oldest: Option<String>,
     /// Старше сообщений нет.
     pub(super) end: bool,
+    /// Сколько сообщений страницы перенесено (записано в базу).
+    pub(super) imported: usize,
 }
 
 /// Ставит чат в очередь переноса; `restart` — пройти историю заново
@@ -155,8 +155,21 @@ pub(super) fn start(state: &AppState, account: &str) {
                     seen.insert(job.chat.clone(), ids);
                 }
                 let skip = seen.get(&job.chat).cloned().unwrap_or_default();
+                // Сообщения переносятся по одному и сразу записываются: страница
+                // с файлами целиком в памяти съедала гигабайты.
                 let page = link
-                    .history_page(&account, &job.chat, job.oldest.as_deref(), &skip)
+                    .history_page(
+                        &account,
+                        &job.chat,
+                        job.oldest.as_deref(),
+                        &skip,
+                        |message| {
+                            if let (Some(id), Some(ids)) = (&message.id, seen.get_mut(&job.chat)) {
+                                ids.insert(id.clone());
+                            }
+                            super::sync::deliver_quiet(&app, message)
+                        },
+                    )
                     .await;
                 step(&app, &account, job, page, &mut seen).await;
             }
@@ -171,16 +184,16 @@ pub(super) fn start(state: &AppState, account: &str) {
     });
 }
 
-/// Пишет страницу и двигает очередь.
+/// Двигает очередь переноса: сообщения страницы уже записаны.
 async fn step(
     app: &AppState,
     account: &str,
     job: Job,
-    page: Result<HistoryPage, String>,
+    page: Result<HistoryTail, String>,
     seen: &mut HashMap<String, HashSet<String>>,
 ) {
-    let page = match page {
-        Ok(page) => page,
+    let tail = match page {
+        Ok(tail) => tail,
         Err(err) => {
             tracing::warn!(account, chat = job.chat, %err, "личный мост: страница истории не загрузилась");
             let failures = job.failures + 1;
@@ -198,17 +211,10 @@ async fn step(
             return;
         }
     };
-    let count = i64::try_from(page.messages.len()).unwrap_or(0);
-    for message in page.messages {
-        if let (Some(id), Some(ids)) = (&message.id, seen.get_mut(&job.chat)) {
-            ids.insert(id.clone());
-        }
-        super::sync::deliver_quiet(app, message).await;
-    }
-    let imported = job.imported + count;
-    let done = page.end || page.oldest.is_none() || imported >= MAX_IMPORT;
-    save(app, account, &job.chat, page.oldest, imported, 0, done).await;
-    if count > 0 {
+    let imported = job.imported + i64::try_from(tail.imported).unwrap_or(0);
+    let done = tail.end || tail.oldest.is_none() || imported >= MAX_IMPORT;
+    save(app, account, &job.chat, tail.oldest, imported, 0, done).await;
+    if tail.imported > 0 {
         super::sync::fix_replies(app, account, &job.chat).await;
         announce(app, account, &job.chat).await;
     }

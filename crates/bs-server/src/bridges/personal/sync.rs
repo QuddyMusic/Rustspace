@@ -18,7 +18,7 @@ const PRESENCE_EVERY: std::time::Duration = std::time::Duration::from_mins(1);
 
 /// Тяжёлая работа мостов (история, профили) идёт по одной: при связывании
 /// сотни чатов разом параллельные загрузки съедали память сервера.
-static HEAVY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+pub(crate) static HEAVY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
 // ─── Файлы ────────────────────────────────────────────────────────────────────
 
@@ -158,10 +158,24 @@ pub(crate) async fn deliver_quiet(state: &AppState, message: Remote) {
     deliver_as(state, message, false).await;
 }
 
+/// Что нужно базе для записи сообщения: только скалярные поля. Байты файлов
+/// в ней нет — иначе каждая попытка записи держала бы свою копию в памяти.
+#[derive(Clone)]
+struct Write {
+    account: String,
+    chat: String,
+    mine: bool,
+    sender: String,
+    text: String,
+    date: Option<i64>,
+    reply_to: Option<String>,
+    remote_id: Option<String>,
+}
+
 /// `live == false` — старое сообщение из истории: пишется молча, без
 /// событий клиентам (иначе перенос тысяч сообщений засыпал бы их событиями);
 /// клиент увидит его, когда подгрузит историю.
-async fn deliver_as(state: &AppState, message: Remote, live: bool) {
+async fn deliver_as(state: &AppState, mut message: Remote, live: bool) {
     if let Some(remote_id) = message.id.clone() {
         let (account, chat) = (message.account.clone(), message.chat.clone());
         let known = state
@@ -171,54 +185,65 @@ async fn deliver_as(state: &AppState, message: Remote, live: bool) {
             return;
         }
     }
-    let attachments = store_files(state, message.files.clone()).await;
+    // Файлы забираем себе: запись сообщения байты больше не нужны.
+    let attachments = store_files(state, std::mem::take(&mut message.files)).await;
+    let write = Write {
+        account: message.account.clone(),
+        chat: message.chat.clone(),
+        mine: message.mine,
+        sender: message.sender.clone(),
+        text: message.text.clone(),
+        date: message.date,
+        reply_to: message.reply_to.clone(),
+        remote_id: message.id.clone(),
+    };
     // Если запись не прошла, пробуем ещё раз без ответа: лучше сообщение без
     // цитаты, чем никакого.
     let (account, chat, remote, has_reply) = (
         message.account.clone(),
         message.chat.clone(),
         message.id.clone(),
-        message.reply_to.is_some(),
+        write.reply_to.is_some(),
     );
     for keep_reply in [true, false] {
-        let (app, message, attachments) = (state.clone(), message.clone(), attachments.clone());
+        let (app, write, attachments) = (state.clone(), write.clone(), attachments.clone());
         let result = state
         .run(move |tx, out| {
             let Some(row) = tx.query_one(
                 "SELECT c.dm_channel_id, c.puppet_id, c.grouped, a.user_id \
                  FROM bs_personal_chats c JOIN bs_personal_accounts a ON a.id = c.account_id \
                  WHERE c.account_id = ? AND c.remote_chat = ?",
-                params![&message.account, &message.chat],
+                params![&write.account, &write.chat],
             )?
             else {
                 return Ok(());
             };
             let channel = row.text("dm_channel_id")?;
-            let (author, content) = if message.mine {
-                (row.text("user_id")?, message.text.clone())
+            let (author, content) = if write.mine {
+                (row.text("user_id")?, write.text.clone())
             } else if row.int("grouped")? != 0 {
                 // В группе пишет один «двойник» чата: автора видно по имени.
-                let name = crate::bridges::clip(&message.sender, 48);
-                let text = if message.text.is_empty() {
+                let name = crate::bridges::clip(&write.sender, 48);
+                let text = if write.text.is_empty() {
                     format!("**{name}**")
                 } else {
-                    format!("**{name}**: {}", message.text)
+                    format!("**{name}**: {}", write.text)
                 };
                 (row.text("puppet_id")?, text)
             } else {
-                (row.text("puppet_id")?, message.text.clone())
+                (row.text("puppet_id")?, write.text.clone())
             };
             let content: String = content.chars().take(4000).collect();
             if content.trim().is_empty() && attachments.is_empty() {
                 return Ok(());
             }
-            let reply_to = match &message.reply_to {
-                Some(remote) if keep_reply => {
-                    local_of(tx, &message.account, Some(&message.chat), remote)?
+            let reply_to = match &write.reply_to {
+                Some(reply) if keep_reply => {
+                    local_of(tx, &write.account, Some(&write.chat), reply)?
                 }
                 _ => None,
             };
-            let unresolved = message.reply_to.is_some() && reply_to.is_none();
+            let unresolved = write.reply_to.is_some() && reply_to.is_none();
             let new = dm::NewMessage {
                 content: (!content.trim().is_empty()).then_some(content),
                 attachments: attachments.clone(),
@@ -233,20 +258,20 @@ async fn deliver_as(state: &AppState, message: Remote, live: bool) {
                 &channel,
                 &author,
                 &new,
-                message.date.unwrap_or_else(now_ms),
+                write.date.unwrap_or_else(now_ms),
             )?;
             let local = created
                 .as_ref()
                 .and_then(|created| created["id"].as_str().map(str::to_owned));
-            if let (Some(local), Some(remote_id)) = (&local, &message.id) {
-                remember(tx, &message.account, &message.chat, remote_id, local)?;
+            if let (Some(local), Some(remote_id)) = (&local, &write.remote_id) {
+                remember(tx, &write.account, &write.chat, remote_id, local)?;
             }
             // Ответ на сообщение, до которого перенос ещё не дошёл.
-            if let (Some(local), Some(remote), true) = (&local, &message.reply_to, unresolved) {
+            if let (Some(local), Some(reply), true) = (&local, &write.reply_to, unresolved) {
                 tx.execute(
                     "INSERT INTO bs_personal_replies (dm_message_id, account_id, remote_chat, reply_remote) \
                      VALUES (?, ?, ?, ?) ON CONFLICT (dm_message_id) DO NOTHING",
-                    params![local, &message.account, &message.chat, remote],
+                    params![local, &write.account, &write.chat, reply],
                 )?;
             }
             Ok(())

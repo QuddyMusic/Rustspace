@@ -159,21 +159,30 @@ impl Link {
     }
 
     /// Страница истории старее сообщения `before` (без него — самая новая);
-    /// сообщения из `known` уже перенесены и не скачиваются.
-    async fn history_page(
+    /// сообщения из `known` уже перенесены и не скачиваются. Новые сообщения
+    /// поступают в `deliver_new` — перенос идёт без накопления байтов в памяти.
+    async fn history_page<F, Fut>(
         &self,
         account: &str,
         chat: &str,
         before: Option<&str>,
         known: &std::collections::HashSet<String>,
-    ) -> Result<import::HistoryPage, String> {
+        deliver_new: F,
+    ) -> Result<import::HistoryTail, String>
+    where
+        F: FnMut(Remote) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
         match self {
-            Self::Matrix(_) => Ok(import::HistoryPage {
-                messages: Vec::new(),
+            Self::Matrix(_) => Ok(import::HistoryTail {
                 oldest: None,
                 end: true,
+                imported: 0,
             }),
-            Self::Telegram(link) => link.history_page(account, chat, before, known).await,
+            Self::Telegram(link) => {
+                link.history_page(account, chat, before, known, deliver_new)
+                    .await
+            }
         }
     }
 

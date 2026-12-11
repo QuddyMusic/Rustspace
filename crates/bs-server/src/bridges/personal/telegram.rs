@@ -67,6 +67,9 @@ const HISTORY_PAGE: usize = 100;
 const MAX_DIALOGS: usize = 1000;
 /// Сколько своих отправленных сообщений помнить, чтобы не вернуть их эхом.
 const SENT_MEMORY: usize = 200;
+/// Сколько собеседников хранить в снимке сессии: карта росла без предела,
+/// а снимок вместе с секретом ложился в базу раз в минуту.
+const MAX_PEERS: usize = 2000;
 
 // ─── Сессия в базе ────────────────────────────────────────────────────────────
 
@@ -84,7 +87,9 @@ struct Snapshot {
 struct Data {
     home_dc: i32,
     dc_options: HashMap<i32, DcOption>,
-    peers: HashMap<PeerId, PeerInfo>,
+    /// Собеседники и номер обращения к ним — для вытеснения самых давних.
+    peers: HashMap<PeerId, (u64, PeerInfo)>,
+    peer_seq: u64,
     updates: UpdatesState,
 }
 
@@ -104,24 +109,33 @@ impl DbSession {
     fn new(snapshot: Option<Snapshot>) -> Self {
         let defaults = SessionData::default();
         let data = match snapshot {
-            Some(snapshot) => Data {
-                home_dc: snapshot.home_dc,
-                dc_options: defaults
-                    .dc_options
-                    .into_iter()
-                    .chain(snapshot.dc_options.into_iter().map(|dc| (dc.id, dc)))
-                    .collect(),
-                peers: snapshot
-                    .peers
-                    .into_iter()
-                    .map(|peer| (peer.id(), peer))
-                    .collect(),
-                updates: snapshot.updates,
-            },
+            Some(snapshot) => {
+                let peer_seq = u64::try_from(snapshot.peers.len()).unwrap_or(u64::MAX);
+                Data {
+                    home_dc: snapshot.home_dc,
+                    dc_options: defaults
+                        .dc_options
+                        .into_iter()
+                        .chain(snapshot.dc_options.into_iter().map(|dc| (dc.id, dc)))
+                        .collect(),
+                    peers: snapshot
+                        .peers
+                        .into_iter()
+                        .enumerate()
+                        .map(|(seen, peer)| {
+                            let seen = u64::try_from(seen).unwrap_or(u64::MAX);
+                            (peer.id(), (seen, peer))
+                        })
+                        .collect(),
+                    peer_seq,
+                    updates: snapshot.updates,
+                }
+            }
             None => Data {
                 home_dc: defaults.home_dc,
                 dc_options: defaults.dc_options,
                 peers: HashMap::new(),
+                peer_seq: 0,
                 updates: UpdatesState::default(),
             },
         };
@@ -151,7 +165,17 @@ impl DbSession {
         let snapshot = Snapshot {
             home_dc: data.home_dc,
             dc_options: data.dc_options.values().cloned().collect(),
-            peers: data.peers.values().cloned().collect(),
+            peers: {
+                // Самых давних отбрасываем: снимок не должен расти без предела.
+                let mut peers: Vec<&(u64, PeerInfo)> = data.peers.values().collect();
+                peers.sort_by_key(|(seen, _)| *seen);
+                peers.reverse();
+                peers
+                    .into_iter()
+                    .take(MAX_PEERS)
+                    .map(|(_, peer)| peer.clone())
+                    .collect()
+            },
             updates: data.updates.clone(),
         };
         serde_json::to_value(snapshot).ok()
@@ -188,20 +212,35 @@ impl Session for DbSession {
     }
 
     fn peer(&self, peer: PeerId) -> BoxFuture<'_, Result<Option<PeerInfo>, Infallible>> {
-        Box::pin(async move { Ok(self.data().peers.get(&peer).cloned()) })
+        Box::pin(async move { Ok(self.data().peers.get(&peer).map(|(_, info)| info.clone())) })
     }
 
     fn cache_peer(&self, peer: PeerInfo) -> BoxFuture<'_, Result<(), Infallible>> {
         Box::pin(async move {
             let changed = {
                 let mut data = self.data();
-                match data.peers.get_mut(&peer.id()) {
-                    Some(known) => known.extend_info(&peer),
+                data.peer_seq = data.peer_seq.wrapping_add(1);
+                let seq = data.peer_seq;
+                let changed = match data.peers.get_mut(&peer.id()) {
+                    Some((seen, known)) => {
+                        *seen = seq;
+                        known.extend_info(&peer)
+                    }
                     None => {
-                        data.peers.insert(peer.id(), peer);
+                        data.peers.insert(peer.id(), (seq, peer));
                         true
                     }
+                };
+                if data.peers.len() > MAX_PEERS
+                    && let Some(oldest) = data
+                        .peers
+                        .iter()
+                        .min_by_key(|(_, (seen, _))| *seen)
+                        .map(|(id, _)| *id)
+                {
+                    data.peers.remove(&oldest);
                 }
+                changed
             };
             if changed {
                 self.touch();
@@ -430,14 +469,21 @@ impl Account {
             .map_err(|err| err.to_string())
     }
 
-    /// Последние сообщения чата, от старых к новым.
-    pub(super) async fn history_page(
+    /// Последние сообщения чата, от старых к новым: каждое перенесённое
+    /// сообщение сразу уходит в `deliver_new`, чтобы не держать страницу
+    /// файлов целиком в памяти.
+    pub(super) async fn history_page<F, Fut>(
         &self,
         account: &str,
         chat: &str,
         before: Option<&str>,
         known: &std::collections::HashSet<String>,
-    ) -> Result<super::import::HistoryPage, String> {
+        mut deliver_new: F,
+    ) -> Result<super::import::HistoryTail, String>
+    where
+        F: FnMut(Remote) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
         let peer = self.peer(chat).await?;
         let mut messages = self.client.iter_messages(peer).limit(HISTORY_PAGE);
         if let Some(before) = before.and_then(|id| id.parse::<i32>().ok()) {
@@ -449,22 +495,29 @@ impl Account {
         }
         let end = page.len() < HISTORY_PAGE;
         let oldest = page.last().map(|message| message.id().to_string());
-        let mut fresh = Vec::new();
+        let mut imported = 0usize;
         // Telegram отдаёт от новых к старым, переносим от старых к новым.
         for message in page.iter().rev() {
             if known.contains(&message.id().to_string()) {
                 continue;
             }
-            if let Some(remote) =
+            // Под семафором тяжёлой работы мостов: параллельные загрузки съели
+            // память сервера. Скачали одно сообщение — записали, потом следующее.
+            let remote = {
+                let Ok(_permit) = super::sync::HEAVY.acquire().await else {
+                    break;
+                };
                 to_remote(&self.client, account, chat, message, HISTORY_FILE).await
-            {
-                fresh.push(remote);
+            };
+            if let Some(remote) = remote {
+                deliver_new(remote).await;
+                imported += 1;
             }
         }
-        Ok(super::import::HistoryPage {
-            messages: fresh,
+        Ok(super::import::HistoryTail {
             oldest,
             end,
+            imported,
         })
     }
 
@@ -664,9 +717,10 @@ pub async fn resume(state: &AppState, account: &str, secret: &Value) -> Result<A
     })
 }
 
-/// Раз в минуту сохраняет изменившуюся сессию.
+/// Раз в пять минут сохраняет изменившуюся сессию. Раньше — раз в минуту:
+/// снимок с картой собеседников сериализовался и лёг в базу слишком часто.
 async fn keep_saved(state: AppState, account: String, mut secret: Value, session: Arc<DbSession>) {
-    let mut timer = tokio::time::interval(Duration::from_mins(1));
+    let mut timer = tokio::time::interval(Duration::from_mins(5));
     loop {
         timer.tick().await;
         if let Some(snapshot) = session.take_snapshot(false) {
