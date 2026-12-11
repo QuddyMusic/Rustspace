@@ -7,7 +7,7 @@
 
 use serde_json::json;
 
-use super::{Outgoing, Remote, RemoteFile, RemoteProfile, enabled};
+use super::{Outgoing, Remote, RemoteFile, RemoteProfile, TgRef, enabled};
 use crate::db::{DbResult, Tx};
 use crate::routes::users::{USER_COLUMNS, sanitize_user};
 use crate::state::{AppState, now_ms};
@@ -22,11 +22,22 @@ pub(crate) static HEAVY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_
 
 // ─── Файлы ────────────────────────────────────────────────────────────────────
 
-/// Кладёт файлы в каталог загрузок как вложения (ещё без сообщения).
-/// Возвращает id вложений; не уложившиеся в лимит пропускаются.
-async fn store_files(state: &AppState, files: Vec<RemoteFile>) -> Vec<String> {
+/// Кладёт файлы как вложения (ещё без сообщения).
+///
+/// Файлы Telegram не скачиваются: для них пишется строка `bs_bridge_media`,
+/// а байты отдаются прокси из Telegram по требованию. Обычные вложения
+/// (например, отправленные с другого устройства) пишутся на диск.
+/// Возвращает id вложений; пропущенные логируются.
+async fn store_files(state: &AppState, account: &str, files: Vec<RemoteFile>) -> Vec<String> {
     let mut ids = Vec::new();
     for file in files {
+        if let Some(tg) = file.tg.as_ref() {
+            match store_proxy_file(state, account, tg, &file.name).await {
+                Ok(id) => ids.push(id),
+                Err(err) => tracing::warn!(%err, "личный мост: прокси-файл не сохранён"),
+            }
+            continue;
+        }
         let limit = usize::try_from(state.config.max_upload_size).unwrap_or(usize::MAX);
         if file.bytes.is_empty() || file.bytes.len() > limit {
             tracing::info!(name = file.name, "личный мост: файл пропущен по размеру");
@@ -38,6 +49,56 @@ async fn store_files(state: &AppState, files: Vec<RemoteFile>) -> Vec<String> {
         }
     }
     ids
+}
+
+/// Имя файла для прокси-раздачи: детерминированное от аккаунта и чата, чтобы
+/// повторная запись того же вложения не плодила дубликаты.
+fn bridge_media_name(account: &str, tg: &TgRef) -> String {
+    use sha2::{Digest as _, Sha256};
+    let digest = hex::encode(Sha256::digest(format!("{account}\u{0}{}", tg.chat)));
+    format!("tgm-{}-{}", tg.remote_id, &digest[..12])
+}
+
+/// Прокси-файл Telegram: байты не хранятся, в базу пишется ссылка на
+/// сообщение той стороны. Имя в каталоге загрузок не используется.
+async fn store_proxy_file(
+    state: &AppState,
+    account: &str,
+    tg: &TgRef,
+    name: &str,
+) -> Result<String, String> {
+    let id = state.ids.next();
+    let original = crate::bridges::clip(name, 120);
+    let mimetype = crate::routes::files::mimetype_for(&original)
+        .unwrap_or("application/octet-stream")
+        .to_owned();
+    let size = tg.size.unwrap_or(0);
+    let filename = bridge_media_name(account, tg);
+    // Для замыкания `run` нужны owned-значения: ссылки из параметров не живут
+    // достаточно долго.
+    let account = account.to_owned();
+    let chat = tg.chat.clone();
+    let remote_id = i64::from(tg.remote_id);
+    let row_id = id.clone();
+    state
+        .run(move |tx, _| {
+            tx.execute(
+                "INSERT INTO bs_bridge_media (filename, account_id, remote_chat, remote_id, name, mimetype, size, created_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
+                 ON CONFLICT (filename) DO NOTHING",
+                params![&filename, &account, &chat, remote_id, &original, &mimetype, size, now_ms()],
+            )?;
+            tx.execute(
+                "INSERT INTO attachments (id, uploader_id, message_id, dm_message_id, filename, original_name, \
+                 mimetype, size, thumbnail_filename, width, height, duration, playable, created_at) \
+                 VALUES (?, NULL, NULL, NULL, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, ?)",
+                params![&row_id, &filename, &original, &mimetype, size, now_ms()],
+            )?;
+            Ok(())
+        })
+        .await
+        .map_err(|err| format!("{err:?}"))?;
+    Ok(id)
 }
 
 async fn store_file(state: &AppState, file: &RemoteFile) -> Result<String, String> {
@@ -186,7 +247,8 @@ async fn deliver_as(state: &AppState, mut message: Remote, live: bool) {
         }
     }
     // Файлы забираем себе: запись сообщения байты больше не нужны.
-    let attachments = store_files(state, std::mem::take(&mut message.files)).await;
+    let account = message.account.clone();
+    let attachments = store_files(state, &account, std::mem::take(&mut message.files)).await;
     let write = Write {
         account: message.account.clone(),
         chat: message.chat.clone(),
@@ -363,14 +425,15 @@ pub(crate) async fn remote_delete(
                     continue;
                 };
                 let author = row.text("user_id")?;
-                stale.extend(dm::delete_message(
-                    tx,
-                    out,
-                    &app.config,
-                    &app.ids,
-                    &row,
-                    &author,
-                )?);
+                for name in dm::delete_message(tx, out, &app.config, &app.ids, &row, &author)? {
+                    // У прокси-файлов (Telegram) данных на диске нет: убираем
+                    // только строку ссылки. У обычных — no-op.
+                    tx.execute(
+                        "DELETE FROM bs_bridge_media WHERE filename = ?",
+                        params![&name],
+                    )?;
+                    stale.push(name);
+                }
             }
             Ok(stale)
         })

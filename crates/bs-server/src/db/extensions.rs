@@ -359,6 +359,25 @@ const EXTENSIONS: &[(&str, &[&str])] = &[
             "CREATE INDEX bs_personal_replies_chat ON bs_personal_replies (account_id, remote_chat)",
         ],
     ),
+    (
+        "0021_bridge_media",
+        &[
+            // Личные мосты Telegram: файлы не скачиваются на сервер, а
+            // остаются в Telegram. Здесь — ссылка «имя файла → сообщение той
+            // стороны», чтобы /api/uploads/ отдавал файл по требованию.
+            "CREATE TABLE bs_bridge_media (
+                filename TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL REFERENCES bs_personal_accounts(id) ON DELETE CASCADE,
+                remote_chat TEXT NOT NULL,
+                remote_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                mimetype TEXT NOT NULL,
+                size BIGINT NOT NULL,
+                created_at BIGINT NOT NULL
+            )",
+            "CREATE INDEX bs_bridge_media_chat ON bs_bridge_media (account_id, remote_chat)",
+        ],
+    ),
 ];
 
 /// Создаёт недостающие таблицы расширений.

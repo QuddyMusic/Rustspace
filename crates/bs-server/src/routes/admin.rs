@@ -128,6 +128,92 @@ pub async fn storage_cleanup_uploads(
     Ok(done.map_or_else(|refusal| refusal, |result| reply(result.to_json(dry))))
 }
 
+/// `POST /api/rustspace/admin/bridge-media/migrate`.
+///
+/// Переносит файлы Telegram, которые мосты скачивали на диск: вместо локальных
+/// копий создаются ссылки на `bs_bridge_media` (байты отдаются прокси из
+/// Telegram), а сами файлы удаляются. Только аккаунты Telegram: у Matrix
+/// прокси-раздачи нет. С `dryRun` — только отчёт, ничего не меняется.
+pub async fn bridge_media_migrate(
+    State(state): State<AppState>,
+    user: AuthUser,
+    body: axum::body::Bytes,
+) -> Outcome {
+    let dry = dry_run(&parse_body(&body));
+    let done = as_admin(&state, &user, move |tx, _| {
+        let rows = tx.query(
+            "SELECT DISTINCT a.filename, a.size, m.account_id, m.remote_chat, m.remote_id, \
+             a.original_name, a.mimetype \
+             FROM attachments a \
+             JOIN dm_messages dm ON dm.id = a.dm_message_id \
+             JOIN bs_personal_chats c ON c.dm_channel_id = dm.dm_channel_id \
+             JOIN bs_personal_messages m ON m.dm_message_id = a.dm_message_id \
+             JOIN bs_personal_accounts p ON p.id = m.account_id \
+             WHERE dm.user_id = c.puppet_id AND p.kind = 'telegram'",
+            params![],
+        )?;
+        let mut migrated = 0usize;
+        let mut targets = Vec::new();
+        for row in rows {
+            let filename = row.text("filename")?;
+            let size = row.int("size")?;
+            let known = tx.query_one(
+                "SELECT 1 FROM bs_bridge_media WHERE filename = ?",
+                params![&filename],
+            )?;
+            if known.is_some() {
+                // Уже прокси: локальная копия всё равно не нужна.
+                targets.push((filename, size));
+                continue;
+            }
+            // Номер сообщения Telegram — число; нечисло (повреждённая строка)
+            // пропускаем: прокси из него не собрать.
+            let Some(remote_id) = row.text("remote_id")?.parse::<i64>().ok() else {
+                continue;
+            };
+            if !dry {
+                tx.execute(
+                    "INSERT INTO bs_bridge_media (filename, account_id, remote_chat, remote_id, \
+                     name, mimetype, size, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    params![
+                        &filename,
+                        row.text("account_id")?,
+                        row.text("remote_chat")?,
+                        remote_id,
+                        row.text("original_name")?,
+                        row.text("mimetype")?,
+                        size,
+                        now_ms()
+                    ],
+                )?;
+            }
+            migrated += 1;
+            targets.push((filename, size));
+        }
+        Ok::<_, ApiError>((migrated, targets))
+    })
+    .await?;
+    let (migrated, targets) = match done {
+        Ok(value) => value,
+        Err(refusal) => return Ok(refusal),
+    };
+    let mut freed = 0i64;
+    let mut deleted = 0usize;
+    if !dry {
+        for (filename, size) in targets {
+            files::delete_upload_file(&state.config, &filename).await;
+            freed += size.max(0);
+            deleted += 1;
+        }
+    }
+    Ok(reply(json!({
+        "migrated": migrated,
+        "deletedFiles": deleted,
+        "freedBytes": freed,
+        "dryRun": dry,
+    })))
+}
+
 /// Пользователь в списке администратора (`toAdminUser`).
 fn admin_user(row: &Row) -> DbResult<Value> {
     Ok(json!({

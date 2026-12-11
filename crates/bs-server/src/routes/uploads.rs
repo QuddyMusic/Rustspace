@@ -65,6 +65,128 @@ fn parse_range(value: &str, size: u64) -> Result<Option<(u64, u64)>, ()> {
     }
 }
 
+/// Общие заголовки раздачи файла: кэш, MIME, CSP, поддержка Range.
+fn file_headers(mimetype: &str, original: &str) -> HeaderMap {
+    let mut out = HeaderMap::new();
+    let fixed = HeaderValue::from_static;
+    out.insert(CACHE_CONTROL, fixed("public, max-age=31536000, immutable"));
+    out.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_str(mimetype).unwrap_or_else(|_| fixed("application/octet-stream")),
+    );
+    out.insert(
+        CONTENT_SECURITY_POLICY,
+        fixed("default-src 'none'; style-src 'unsafe-inline'; img-src 'self'"),
+    );
+    out.insert(ACCEPT_RANGES, fixed("bytes"));
+    // Всё, что браузер мог бы исполнить или отрисовать как страницу, отдаётся
+    // только на скачивание.
+    let inline = mimetype != "image/svg+xml"
+        && (mimetype.starts_with("image/")
+            || mimetype.starts_with("video/")
+            || mimetype.starts_with("audio/"));
+    if !inline
+        && let Ok(value) = HeaderValue::from_str(&format!(
+            "attachment; filename=\"{}\"",
+            encode_uri_component(original)
+        ))
+    {
+        out.insert(CONTENT_DISPOSITION, value);
+    }
+    out
+}
+
+/// Файл Telegram по прокси: байты не хранятся, а берутся из Telegram на
+/// каждый запрос. Ссылка живёт в `bs_bridge_media`.
+async fn proxy_file(state: &AppState, filename: &str, headers: HeaderMap) -> Response {
+    let missing = || ApiError::not_found("file_not_found").into_response();
+    let unavailable = || {
+        ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "bridge_media_unavailable").into_response()
+    };
+    let name = filename.to_owned();
+    let row = state
+        .db
+        .transaction(move |tx| {
+            let row = tx.query_one(
+                "SELECT account_id, remote_chat, remote_id, name, mimetype, size \
+                 FROM bs_bridge_media WHERE filename = ?",
+                params![&name],
+            )?;
+            Ok::<_, ApiError>(match row {
+                Some(row) => Some((
+                    row.text("account_id")?,
+                    row.text("remote_chat")?,
+                    row.int("remote_id")?,
+                    row.text("name")?,
+                    row.text("mimetype")?,
+                    row.int("size")?,
+                )),
+                None => None,
+            })
+        })
+        .await
+        .ok()
+        .flatten();
+    let Some((account, chat, remote_id, original, mimetype, size)) = row else {
+        return missing();
+    };
+    let Ok(remote_id) = i32::try_from(remote_id) else {
+        return missing();
+    };
+    let Some(link) = state.personal.link(&account) else {
+        return unavailable();
+    };
+    let Some(tg) = link.telegram() else {
+        return unavailable();
+    };
+    // Размер из базы — снимок на момент приёма сообщения; Range проверяем
+    // только когда он известен (иначе Telegram сам решит, сколько отдать).
+    let size = if size > 0 { Some(size as u64) } else { None };
+    let range = size.and_then(|size| {
+        headers
+            .get(RANGE)
+            .and_then(|value| value.to_str().ok())
+            .map(|value| parse_range(value, size))
+    });
+    let mut out = file_headers(&mimetype, &original);
+    let fixed = HeaderValue::from_static;
+    if range == Some(Err(())) {
+        out.insert(
+            CONTENT_RANGE,
+            HeaderValue::from_str(&format!("bytes */{}", size.unwrap_or(0)))
+                .unwrap_or_else(|_| fixed("bytes */0")),
+        );
+        return (StatusCode::RANGE_NOT_SATISFIABLE, out).into_response();
+    }
+    let range = range.and_then(|result| result.ok().flatten());
+    match tg.stream_media(&chat, remote_id, range).await {
+        Ok((_, body)) => {
+            let status = match range {
+                Some((start, end)) => {
+                    if let Ok(value) =
+                        HeaderValue::from_str(&format!("bytes {start}-{end}/{}", size.unwrap_or(0)))
+                    {
+                        out.insert(CONTENT_RANGE, value);
+                    }
+                    out.insert(CONTENT_LENGTH, HeaderValue::from(end - start + 1));
+                    StatusCode::PARTIAL_CONTENT
+                }
+                None => {
+                    if let Some(size) = size {
+                        out.insert(CONTENT_LENGTH, HeaderValue::from(size));
+                    }
+                    StatusCode::OK
+                }
+            };
+            (status, out, body).into_response()
+        }
+        Err(err) => {
+            tracing::warn!(%err, file = %filename, "личный мост: прокси-файл не отдан");
+            ApiError::new(StatusCode::BAD_GATEWAY, "bridge_media_unavailable").into_response()
+        }
+    }
+}
+
 fn file_body(file: tokio::fs::File, length: u64) -> Body {
     let stream = futures_util::stream::unfold((file, length), |(mut file, left)| async move {
         if left == 0 {
@@ -93,12 +215,15 @@ pub async fn get(
     headers: HeaderMap,
 ) -> Response {
     let missing = || ApiError::not_found("file_not_found").into_response();
+    let safe = files::basename(&filename).to_owned();
     let Some(path) = files::upload_path(&state.config, &filename) else {
         return missing();
     };
-    let safe = files::basename(&filename).to_owned();
     let Ok(mut file) = tokio::fs::File::open(&path).await else {
-        return missing();
+        // На диске файла нет: если есть ссылка на Telegram — отдаём байты
+        // прямо из Telegram (новые прокси-файлы и мигрированные старые),
+        // иначе считаем файл потерянным.
+        return proxy_file(&state, &filename, headers).await;
     };
     let Ok(meta) = file.metadata().await else {
         return missing();
@@ -133,32 +258,8 @@ pub async fn get(
         ),
     };
 
-    let mut out = HeaderMap::new();
+    let mut out = file_headers(&mimetype, &original);
     let fixed = HeaderValue::from_static;
-    out.insert(CACHE_CONTROL, fixed("public, max-age=31536000, immutable"));
-    out.insert(
-        CONTENT_TYPE,
-        HeaderValue::from_str(&mimetype).unwrap_or_else(|_| fixed("application/octet-stream")),
-    );
-    out.insert(
-        CONTENT_SECURITY_POLICY,
-        fixed("default-src 'none'; style-src 'unsafe-inline'; img-src 'self'"),
-    );
-    out.insert(ACCEPT_RANGES, fixed("bytes"));
-    // Всё, что браузер мог бы исполнить или отрисовать как страницу, отдаётся
-    // только на скачивание.
-    let inline = mimetype != "image/svg+xml"
-        && (mimetype.starts_with("image/")
-            || mimetype.starts_with("video/")
-            || mimetype.starts_with("audio/"));
-    if !inline
-        && let Ok(value) = HeaderValue::from_str(&format!(
-            "attachment; filename=\"{}\"",
-            encode_uri_component(&original)
-        ))
-    {
-        out.insert(CONTENT_DISPOSITION, value);
-    }
 
     let range = headers
         .get(RANGE)

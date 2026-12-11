@@ -68,6 +68,20 @@ pub(crate) struct RemoteFile {
     pub(crate) name: String,
     /// Содержимое.
     pub(crate) bytes: Vec<u8>,
+    /// Telegram: файл не скачивается, а проксируется — ссылка на сообщение
+    /// той стороны (файл остаётся в Telegram, сервер отдаёт его по требованию).
+    pub(crate) tg: Option<TgRef>,
+}
+
+/// Где файл лежит в Telegram для прокси-раздачи.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TgRef {
+    /// Чат в формате Bot API.
+    pub(crate) chat: String,
+    /// Номер сообщения в этом чате.
+    pub(crate) remote_id: i32,
+    /// Известный размер файла, байт.
+    pub(crate) size: Option<i64>,
 }
 
 /// Профиль собеседника на той стороне.
@@ -119,6 +133,14 @@ pub(crate) enum Link {
 }
 
 impl Link {
+    /// Аккаунт Telegram для прокси-раздачи медиа; `None` — Matrix.
+    pub(crate) fn telegram(&self) -> Option<&telegram::Account> {
+        match self {
+            Self::Telegram(account) => Some(account),
+            Self::Matrix(_) => None,
+        }
+    }
+
     /// Отправляет; номер нового сообщения той стороны, если он известен.
     async fn send(&self, chat: &str, message: &Outgoing) -> Result<Option<String>, String> {
         match self {
@@ -245,7 +267,7 @@ impl Personal {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn link(&self, account: &str) -> Option<Arc<Link>> {
+    pub(crate) fn link(&self, account: &str) -> Option<Arc<Link>> {
         self.links().get(account).cloned()
     }
 

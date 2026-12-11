@@ -24,12 +24,14 @@ use grammers_session::types::{
 use grammers_session::{BoxFuture, Session, SessionData};
 use serde_json::{Value, json};
 
-use grammers_client::media::Media;
+use axum::body::{Body, Bytes};
+use grammers_client::InvocationError;
+use grammers_client::media::{Downloadable, Media};
 use grammers_client::message::{InputMessage, InputReactions, Message};
 use grammers_client::tl;
 
 use super::{
-    Outgoing, Remote, RemoteChat, RemoteFile, RemoteProfile, deliver, save_secret, set_error,
+    Outgoing, Remote, RemoteChat, RemoteFile, RemoteProfile, TgRef, deliver, save_secret, set_error,
 };
 use crate::bridges::backoff;
 use crate::state::AppState;
@@ -55,11 +57,12 @@ fn unreachable_message(state: &AppState) -> String {
     }
 }
 
-/// Файлы больше не скачиваются из Telegram.
+/// Фото профиля собеседника: скачивается для аватарки моста.
 const MAX_FILE: usize = 50 * 1024 * 1024;
-/// Файлы из истории крупнее не переносим (пометка в тексте, файл остаётся
-/// в Telegram): история переносится вся, и диск сервера не резиновый.
-const HISTORY_FILE: usize = 20 * 1024 * 1024;
+/// Кусок `GetFile` за один запрос — как у grammers.
+const TG_CHUNK: i64 = 512 * 1024;
+/// Сколько раз переходить в другой датацентр по ответу 303.
+const TG_MIGRATE_TRIES: u8 = 3;
 /// Сообщений на страницу переносимой истории (столько Telegram отдаёт за раз).
 const HISTORY_PAGE: usize = 100;
 
@@ -372,6 +375,121 @@ impl Account {
             .ok_or_else(|| "чат неизвестен сессии: откройте список чатов ещё раз".to_owned())
     }
 
+    /// Медиа из Telegram для прокси-раздачи: (известный размер, поток байтов).
+    ///
+    /// Файл на сервере не хранится: байты берутся из Telegram на каждый запрос
+    /// и уходят клиенту строком. Нужен один RPC `get_messages_by_id` — из него
+    /// берётся «место» файла (датацентр и смещения).
+    ///
+    /// # Errors
+    /// Строка с причиной: чат/сообщение/файл недоступны или Telegram не ответил.
+    pub(crate) async fn stream_media(
+        &self,
+        chat: &str,
+        remote_id: i32,
+        range: Option<(u64, u64)>,
+    ) -> Result<(Option<u64>, Body), String> {
+        let peer = self.peer(chat).await?;
+        let messages = self
+            .client
+            .get_messages_by_id(peer, &[remote_id])
+            .await
+            .map_err(|err| err.to_string())?;
+        let message = messages
+            .into_iter()
+            .next()
+            .flatten()
+            .ok_or_else(|| "сообщения нет в Telegram".to_owned())?;
+        let media = message
+            .media()
+            .ok_or_else(|| "в сообщении нет файла".to_owned())?;
+        let location = media
+            .to_raw_input_location()
+            .ok_or_else(|| "файл больше не доступен в Telegram".to_owned())?;
+        let size = media
+            .size()
+            .and_then(|size| u64::try_from(size).ok())
+            .filter(|size| *size > 0);
+        Ok((size, self.file_body(location, media.dc_id(), range)))
+    }
+
+    /// Поток байтов файла через `GetFile`: куски по [`TG_CHUNK`].
+    /// `range` — байтовый диапазон включительно; `None` — весь файл.
+    /// Смена датацентра (ответ 303) обрабатывается переходом в новый DC.
+    fn file_body(
+        &self,
+        location: tl::enums::InputFileLocation,
+        dc: Option<i32>,
+        range: Option<(u64, u64)>,
+    ) -> Body {
+        let end = range.map(|(_, end)| end);
+        let offset = range.map_or(0, |(start, _)| start);
+        let client = self.client.clone();
+        let stream = futures_util::stream::unfold(
+            (client, location, offset, end, dc, 0u8),
+            |(client, location, mut offset, end, mut dc, mut tries)| async move {
+                loop {
+                    if let Some(end) = end
+                        && offset > end
+                    {
+                        return None;
+                    }
+                    let want = match end {
+                        Some(end) => (end + 1 - offset).min(TG_CHUNK as u64),
+                        None => TG_CHUNK as u64,
+                    };
+                    let Ok(limit) = i32::try_from(want) else {
+                        return Some((
+                            Err(std::io::Error::other("неверный размер куска")),
+                            (client, location, offset, end, dc, tries),
+                        ));
+                    };
+                    let request = &tl::functions::upload::GetFile {
+                        precise: false,
+                        cdn_supported: false,
+                        location: location.clone(),
+                        offset: offset as i64,
+                        limit,
+                    };
+                    let result = match dc {
+                        Some(dc) => client.invoke_in_dc(dc, request).await,
+                        None => client.invoke(request).await,
+                    };
+                    match result {
+                        Ok(tl::enums::upload::File::File(file)) => {
+                            if file.bytes.is_empty() {
+                                return None;
+                            }
+                            offset += file.bytes.len() as u64;
+                            return Some((
+                                Ok::<_, std::io::Error>(Bytes::from(file.bytes)),
+                                (client, location, offset, end, dc, tries),
+                            ));
+                        }
+                        // cdn_supported = false — такого не должно случаться.
+                        Ok(tl::enums::upload::File::CdnRedirect(_)) => return None,
+                        // 303: файл лежит в другом датацентре — идём туда.
+                        Err(InvocationError::Rpc(err)) if err.code == 303 => {
+                            tries += 1;
+                            if tries >= TG_MIGRATE_TRIES {
+                                return None;
+                            }
+                            dc = err.value.and_then(|value| i32::try_from(value).ok());
+                        }
+                        Err(err) => {
+                            tracing::debug!(%err, "личный мост Telegram: файл не отдался");
+                            return Some((
+                                Err(std::io::Error::other(err.to_string())),
+                                (client, location, offset, end, dc, tries),
+                            ));
+                        }
+                    }
+                }
+            },
+        );
+        Body::from_stream(stream)
+    }
+
     /// Отправляет текст и файлы (первый — с подписью и ответом). Номер
     /// первого отправленного сообщения.
     pub(super) async fn send_full(
@@ -501,15 +619,9 @@ impl Account {
             if known.contains(&message.id().to_string()) {
                 continue;
             }
-            // Под семафором тяжёлой работы мостов: параллельные загрузки съели
-            // память сервера. Скачали одно сообщение — записали, потом следующее.
-            let remote = {
-                let Ok(_permit) = super::sync::HEAVY.acquire().await else {
-                    break;
-                };
-                to_remote(&self.client, account, chat, message, HISTORY_FILE).await
-            };
-            if let Some(remote) = remote {
+            // Файлы больше не скачиваются: перенос истории не держит память
+            // и не ждёт сеть — байты отдаются прокси по требованию.
+            if let Some(remote) = to_remote(account, chat, message) {
                 deliver_new(remote).await;
                 imported += 1;
             }
@@ -776,8 +888,7 @@ async fn listen(
                 if message.outgoing() && was_sent(&sent, &chat, message.text().trim()) {
                     continue;
                 }
-                if let Some(remote) = to_remote(&client, &account, &chat, &message, MAX_FILE).await
-                {
+                if let Some(remote) = to_remote(&account, &chat, &message) {
                     deliver(&state, remote).await;
                 }
             }
@@ -822,13 +933,10 @@ async fn listen(
 }
 
 /// Сообщение Telegram → сообщение моста (с файлами).
-async fn to_remote(
-    client: &Client,
-    account: &str,
-    chat: &str,
-    message: &Message,
-    limit: usize,
-) -> Option<Remote> {
+///
+/// Файлы не скачиваются: для каждого вложения запоминается ссылка на
+/// сообщение Telegram, а байты отдаются прокси по требованию (`stream_media`).
+fn to_remote(account: &str, chat: &str, message: &Message) -> Option<Remote> {
     let mut text = message.text().trim().to_owned();
     // Пересланное помечаем, иначе в переписке не понять, чьи это слова.
     if let Some(tl::enums::MessageFwdHeader::Header(header)) = message.forward_header() {
@@ -842,7 +950,7 @@ async fn to_remote(
             format!("↪ Переслано{from}\n{text}")
         };
     }
-    let (files, skipped) = message_files(client, message, limit).await;
+    let (files, skipped) = message_files(chat, message);
     if let Some(note) = skipped {
         if !text.is_empty() {
             text.push('\n');
@@ -910,12 +1018,8 @@ fn is_round(document: &grammers_client::media::Document) -> bool {
 }
 
 /// Фото, файл, видео, голосовое или стикер сообщения.
-/// Файлы сообщения и пометка о пропущенном (слишком большом) файле.
-async fn message_files(
-    client: &Client,
-    message: &Message,
-    limit: usize,
-) -> (Vec<RemoteFile>, Option<String>) {
+/// Файлы сообщения и пометка о файле, который не удалось перенести.
+fn message_files(chat: &str, message: &Message) -> (Vec<RemoteFile>, Option<String>) {
     let Some(media) = message.media() else {
         return (Vec::new(), None);
     };
@@ -941,18 +1045,9 @@ async fn message_files(
         }
         other => return (Vec::new(), media_note(other)),
     };
-    // Размер известен заранее: большой файл даже не начинаем качать.
-    if let Some(size) = media.size().filter(|size| *size > limit) {
-        let mb = size.div_ceil(1024 * 1024);
-        return (
-            Vec::new(),
-            Some(format!(
-                "📎 {name}, {mb} МБ — файл слишком большой, он остался в Telegram"
-            )),
-        );
-    }
-    let bytes = download(client, &media, limit).await;
-    if bytes.is_empty() {
+    // Скачивать нечего: файл остаётся в Telegram. Если у вложения нет
+    // «места» (старое медиа, которого Telegram уже отдал) — делаем пометку.
+    if media.to_raw_input_location().is_none() {
         return (
             Vec::new(),
             Some(format!(
@@ -960,7 +1055,19 @@ async fn message_files(
             )),
         );
     }
-    (vec![RemoteFile { name, bytes }], None)
+    let tg = TgRef {
+        chat: chat.to_owned(),
+        remote_id: id,
+        size: media.size().and_then(|size| i64::try_from(size).ok()),
+    };
+    (
+        vec![RemoteFile {
+            name,
+            bytes: Vec::new(),
+            tg: Some(tg),
+        }],
+        None,
+    )
 }
 
 fn extension_for(mime: &str) -> &'static str {
