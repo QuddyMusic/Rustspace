@@ -23,13 +23,16 @@ use crate::files::ProfileImage;
 const THUMBNAIL_MAX_WIDTH: u32 = 800;
 /// Предел на внешнюю программу.
 const FFMPEG_TIMEOUT: Duration = Duration::from_secs(10);
-/// Видео крупнее читаем своим декодером только через ffmpeg (файл целиком
-/// ложится в память).
-const OWN_VIDEO_MAX: u64 = 512 * 1024 * 1024;
+/// Видео крупнее этого не читаем своим декодером: файл целиком ложится в
+/// память, а миниатюру для такого всё равно делает ffmpeg.
+const OWN_VIDEO_MAX: u64 = 64 * 1024 * 1024;
 /// Кадр видео больше этого не разбирается.
 const MAX_FRAME_BYTES: usize = 50 * 1024 * 1024;
-/// Картинки больше этого числа точек не декодируются: защита от «бомб».
-const MAX_PIXELS: u64 = 100_000_000;
+/// Картинки больше этого числа точек не декодируются: защита от «бомб» и
+/// памяти. 36 млн точек — это около 6000×6000, больше, чем у большинства
+/// снимков смартфонов; декодирование 100 млн точек давало бы ~400 МБ RGBA
+/// на один файл.
+const MAX_PIXELS: u64 = 36_000_000;
 
 /// Что удалось узнать о файле.
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -370,25 +373,28 @@ pub async fn process(
             }
         }
     } else if mimetype.starts_with("video/") {
-        // H.264 в MP4/MOV разбирается своими силами, остальное — через ffmpeg.
-        if let Some(own) = own_video(source, target.clone()).await {
-            result.thumbnail = Some(thumb_name.to_owned());
-            result.width = Some(own.0);
-            result.height = Some(own.1);
-            result.duration = Some(own.2);
-            result.playable = classify_video_playable(mimetype, Some("h264"));
-            return result;
-        }
-        if let Some((width, height)) = video_thumbnail(source, target).await {
+        // Сначала ffmpeg: он читает файл потоком и памяти почти не тратит.
+        // Если его нет или он не справился — H.264 своим декодером, но только
+        // у небольших файлов: чтение файла целиком в память дорого.
+        let mut thumb = false;
+        if let Some((width, height)) = video_thumbnail(source, target.clone()).await {
             result.thumbnail = Some(thumb_name.to_owned());
             result.width = Some(width);
             result.height = Some(height);
+            thumb = true;
         }
         if let Some(meta) = probe_media(source, true).await {
             result.duration = meta.duration;
             result.width = result.width.or(meta.width);
             result.height = result.height.or(meta.height);
             result.playable = classify_video_playable(mimetype, meta.codec.as_deref());
+        }
+        if !thumb && let Some(own) = own_video(source, target).await {
+            result.thumbnail = Some(thumb_name.to_owned());
+            result.width = Some(own.0);
+            result.height = Some(own.1);
+            result.duration = Some(own.2);
+            result.playable = classify_video_playable(mimetype, Some("h264"));
         }
     } else if mimetype.starts_with("audio/") {
         result.duration = probe_media(source, false)
