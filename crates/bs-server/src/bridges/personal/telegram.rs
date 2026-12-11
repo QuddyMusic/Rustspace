@@ -57,8 +57,6 @@ fn unreachable_message(state: &AppState) -> String {
     }
 }
 
-/// Фото профиля собеседника: скачивается для аватарки моста.
-const MAX_FILE: usize = 50 * 1024 * 1024;
 /// Кусок `GetFile` за один запрос — как у grammers.
 const TG_CHUNK: i64 = 512 * 1024;
 /// Сколько раз переходить в другой датацентр по ответу 303.
@@ -413,6 +411,36 @@ impl Account {
         Ok((size, self.file_body(location, media.dc_id(), range)))
     }
 
+    /// Фото профиля собеседника для аватарки: байты берутся из Telegram на
+    /// каждый запрос.
+    ///
+    /// # Errors
+    /// Строка с причиной: чат или фото недоступны, либо Telegram не ответил.
+    pub(crate) async fn stream_profile_photo(
+        &self,
+        chat: &str,
+    ) -> Result<(Option<u64>, Body), String> {
+        let peer_ref = self.peer(chat).await?;
+        let peer = self
+            .client
+            .resolve_peer(peer_ref)
+            .await
+            .map_err(|err| err.to_string())?;
+        let photo = peer
+            .photo(false)
+            .await
+            .map_err(|err| err.to_string())?
+            .ok_or_else(|| "фото профиля нет в Telegram".to_owned())?;
+        let location = photo
+            .to_raw_input_location()
+            .ok_or_else(|| "фото больше не доступно в Telegram".to_owned())?;
+        let size = photo
+            .size()
+            .and_then(|size| u64::try_from(size).ok())
+            .filter(|size| *size > 0);
+        Ok((size, self.file_body(location, photo.dc_id(), None)))
+    }
+
     /// Поток байтов файла через `GetFile`: куски по [`TG_CHUNK`].
     /// `range` — байтовый диапазон включительно; `None` — весь файл.
     /// Смена датацентра (ответ 303) обрабатывается переходом в новый DC.
@@ -663,13 +691,9 @@ impl Account {
             .collect()
     }
 
-    /// Фото, «о себе» и «в сети» собеседника; фото с id `photo_known` не
-    /// скачивается заново.
-    pub(super) async fn profile(
-        &self,
-        chat: &str,
-        photo_known: Option<&str>,
-    ) -> Option<RemoteProfile> {
+    /// Фото (только его id), «о себе» и «в сети» собеседника. Байты фото не
+    /// скачиваются: аватарка отдаётся прокси из Telegram по требованию.
+    pub(super) async fn profile(&self, chat: &str) -> Option<RemoteProfile> {
         let peer_ref = self.peer(chat).await.ok()?;
         let peer = self.client.resolve_peer(peer_ref).await.ok()?;
         let mut profile = RemoteProfile::default();
@@ -686,21 +710,12 @@ impl Account {
                 profile.bio = about.about.filter(|text| !text.trim().is_empty());
             }
         }
-        let photo_id = match &peer {
-            Peer::User(user) => user.photo().map(|photo| photo.photo_id),
-            Peer::Group(group) => group.photo().map(|photo| photo.photo_id),
-            Peer::Channel(channel) => channel.photo().map(|photo| photo.photo_id),
-            Peer::Community(community) => community.photo().map(|photo| photo.photo_id),
+        profile.photo = match &peer {
+            Peer::User(user) => user.photo().map(|photo| photo.photo_id.to_string()),
+            Peer::Group(group) => group.photo().map(|photo| photo.photo_id.to_string()),
+            Peer::Channel(channel) => channel.photo().map(|photo| photo.photo_id.to_string()),
+            Peer::Community(community) => community.photo().map(|photo| photo.photo_id.to_string()),
         };
-        if let Some(photo_id) = photo_id.map(|id| id.to_string())
-            && photo_known != Some(photo_id.as_str())
-            && let Ok(Some(photo)) = peer.photo(false).await
-        {
-            let bytes = download(&self.client, &photo, MAX_FILE).await;
-            if !bytes.is_empty() {
-                profile.photo = Some((photo_id, bytes));
-            }
-        }
         Some(profile)
     }
 
@@ -1083,31 +1098,6 @@ fn extension_for(mime: &str) -> &'static str {
         "audio/mp4" => ".m4a",
         "application/pdf" => ".pdf",
         _ => "",
-    }
-}
-
-/// Скачивает целиком (пусто — не вышло или больше `limit`).
-async fn download<D: grammers_client::media::Downloadable + Sync>(
-    client: &Client,
-    item: &D,
-    limit: usize,
-) -> Vec<u8> {
-    let mut parts = client.iter_download(item);
-    let mut bytes = Vec::new();
-    loop {
-        match parts.next().await {
-            Ok(Some(chunk)) => {
-                bytes.extend_from_slice(&chunk);
-                if bytes.len() > limit {
-                    return Vec::new();
-                }
-            }
-            Ok(None) => return bytes,
-            Err(err) => {
-                tracing::debug!(%err, "личный мост Telegram: файл не скачался");
-                return Vec::new();
-            }
-        }
     }
 }
 

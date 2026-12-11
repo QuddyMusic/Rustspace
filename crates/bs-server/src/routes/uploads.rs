@@ -128,7 +128,8 @@ async fn proxy_file(state: &AppState, filename: &str, headers: HeaderMap) -> Res
         .ok()
         .flatten();
     let Some((account, chat, remote_id, original, mimetype, size)) = row else {
-        return missing();
+        // Не файл сообщения — могла быть аватарка мостового профиля.
+        return proxy_photo(state, filename).await;
     };
     let Ok(remote_id) = i32::try_from(remote_id) else {
         return missing();
@@ -182,6 +183,54 @@ async fn proxy_file(state: &AppState, filename: &str, headers: HeaderMap) -> Res
         }
         Err(err) => {
             tracing::warn!(%err, file = %filename, "личный мост: прокси-файл не отдан");
+            ApiError::new(StatusCode::BAD_GATEWAY, "bridge_media_unavailable").into_response()
+        }
+    }
+}
+
+/// Аватарка из Telegram: байты не хранятся, ссылка живёт в `bs_bridge_photos`.
+async fn proxy_photo(state: &AppState, filename: &str) -> Response {
+    let missing = || ApiError::not_found("file_not_found").into_response();
+    let unavailable = || {
+        ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "bridge_media_unavailable").into_response()
+    };
+    let name = filename.to_owned();
+    let row = state
+        .db
+        .transaction(move |tx| {
+            let row = tx.query_one(
+                "SELECT account_id, remote_chat FROM bs_bridge_photos WHERE filename = ?",
+                params![&name],
+            )?;
+            Ok::<_, ApiError>(match row {
+                Some(row) => Some((row.text("account_id")?, row.text("remote_chat")?)),
+                None => None,
+            })
+        })
+        .await
+        .ok()
+        .flatten();
+    let Some((account, chat)) = row else {
+        return missing();
+    };
+    let Some(link) = state.personal.link(&account) else {
+        return unavailable();
+    };
+    let Some(tg) = link.telegram() else {
+        return unavailable();
+    };
+    let mut out = file_headers("image/jpeg", "photo.jpg");
+    // Фото целиком и небольшое: диапазоны не объявляем, хотя бы один RPC.
+    out.remove(ACCEPT_RANGES);
+    match tg.stream_profile_photo(&chat).await {
+        Ok((size, body)) => {
+            if let Some(size) = size {
+                out.insert(CONTENT_LENGTH, HeaderValue::from(size));
+            }
+            (StatusCode::OK, out, body).into_response()
+        }
+        Err(err) => {
+            tracing::warn!(%err, file = %filename, "личный мост: фото профиля не отдано");
             ApiError::new(StatusCode::BAD_GATEWAY, "bridge_media_unavailable").into_response()
         }
     }

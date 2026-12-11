@@ -87,8 +87,9 @@ pub(crate) struct TgRef {
 /// Профиль собеседника на той стороне.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct RemoteProfile {
-    /// Фото: (стабильный id, байты JPEG); `None` — фото нет.
-    pub(crate) photo: Option<(String, Vec<u8>)>,
+    /// Стабильный id фото профиля; `None` — фото нет. Байты не скачиваются:
+    /// аватарка отдаётся прокси из Telegram (таблица `bs_bridge_photos`).
+    pub(crate) photo: Option<String>,
     /// «О себе».
     pub(crate) bio: Option<String>,
     /// В сети ли сейчас (`None` — не знаем: группа, канал).
@@ -216,11 +217,11 @@ impl Link {
         }
     }
 
-    /// Профиль собеседника; `photo_known` — id уже загруженного фото.
-    async fn profile(&self, chat: &str, photo_known: Option<&str>) -> Option<RemoteProfile> {
+    /// Профиль собеседника.
+    async fn profile(&self, chat: &str) -> Option<RemoteProfile> {
         match self {
             Self::Matrix(_) => None,
-            Self::Telegram(account) => account.profile(chat, photo_known).await,
+            Self::Telegram(account) => account.profile(chat).await,
         }
     }
 

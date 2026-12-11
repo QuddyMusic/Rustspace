@@ -378,6 +378,20 @@ const EXTENSIONS: &[(&str, &[&str])] = &[
             "CREATE INDEX bs_bridge_media_chat ON bs_bridge_media (account_id, remote_chat)",
         ],
     ),
+    (
+        "0022_bridge_photos",
+        &[
+            // Аватарки личных мостов Telegram: байты не хранятся, а отдаются
+            // прокси из Telegram. Ссылка «имя файла → профиль той стороны».
+            "CREATE TABLE bs_bridge_photos (
+                filename TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL REFERENCES bs_personal_accounts(id) ON DELETE CASCADE,
+                remote_chat TEXT NOT NULL,
+                photo_id TEXT NOT NULL,
+                created_at BIGINT NOT NULL
+            )",
+        ],
+    ),
 ];
 
 /// Создаёт недостающие таблицы расширений.

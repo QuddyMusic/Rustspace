@@ -579,17 +579,20 @@ pub(crate) async fn remote_presence(state: &AppState, account: &str, chat: &str,
     }
 }
 
+/// Имя аватарки для прокси-раздачи: детерминированное от аккаунта, чата и
+/// id фото — при смене фото имя (и URL) меняется, кэш не стареет.
+fn bridge_photo_name(account: &str, chat: &str, photo_id: &str) -> String {
+    use sha2::{Digest as _, Sha256};
+    let digest = hex::encode(Sha256::digest(format!("{account}\u{0}{chat}")));
+    format!("tgp-{photo_id}-{}", &digest[..12])
+}
+
 /// Фото, «о себе» и «в сети» собеседника — в марионетку.
 async fn apply_profile(state: &AppState, account: &str, chat: &str, profile: RemoteProfile) {
-    let mut avatar = None;
-    if let Some((photo_id, bytes)) = &profile.photo {
-        let name = format!("{}.jpg", state.ids.next());
-        if let Some(path) = crate::files::upload_path(&state.config, &name)
-            && tokio::fs::write(&path, bytes).await.is_ok()
-        {
-            avatar = Some((photo_id.clone(), name));
-        }
-    }
+    let avatar = profile
+        .photo
+        .as_ref()
+        .map(|photo_id| (photo_id.clone(), bridge_photo_name(account, chat, photo_id)));
     let (account_id, chat_id) = (account.to_owned(), chat.to_owned());
     let bio = profile.bio.clone();
     let replaced = state
@@ -605,11 +608,23 @@ async fn apply_profile(state: &AppState, account: &str, chat: &str, profile: Rem
                         .query_one("SELECT avatar FROM users WHERE id = ?", params![&puppet])?
                         .and_then(|row| row.opt_text("avatar").ok().flatten())
                     {
+                        // Старую ссылку убираем сразу; файл (если это старая
+                        // аватарка на диске) — после транзакции.
+                        tx.execute(
+                            "DELETE FROM bs_bridge_photos WHERE filename = ?",
+                            params![&old],
+                        )?;
                         replaced.push(old);
                     }
                     tx.execute(
                         "UPDATE users SET avatar = ? WHERE id = ?",
                         params![name, &puppet],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO bs_bridge_photos (filename, account_id, remote_chat, photo_id, created_at) \
+                         VALUES (?, ?, ?, ?, ?) \
+                         ON CONFLICT (filename) DO UPDATE SET photo_id = excluded.photo_id",
+                        params![name, &account_id, &chat_id, photo_id, now_ms()],
                     )?;
                     tx.execute(
                         "UPDATE bs_personal_chats SET photo_id = ? WHERE account_id = ? AND remote_chat = ?",
@@ -661,7 +676,7 @@ pub(crate) fn after_link(state: &AppState, account: &str, chat: &str) {
         let Some(link) = app.personal.link(&account) else {
             return;
         };
-        if let Some(profile) = link.profile(&chat, None).await {
+        if let Some(profile) = link.profile(&chat).await {
             apply_profile(&app, &account, &chat, profile).await;
         }
     });
@@ -778,8 +793,7 @@ fn poll_presence(state: &AppState, account: &str) {
     });
 }
 
-/// После подключения аккаунта: профили всех связанных чатов (фото — только
-/// если поменялось).
+/// После подключения аккаунта: профили всех связанных чатов.
 pub(crate) fn refresh_profiles(state: &AppState, account: &str) {
     let (app, account) = (state.clone(), account.to_owned());
     tokio::spawn(async move {
@@ -791,22 +805,22 @@ pub(crate) fn refresh_profiles(state: &AppState, account: &str) {
             .run(move |tx, _| {
                 Ok(tx
                     .query(
-                        "SELECT remote_chat, photo_id FROM bs_personal_chats WHERE account_id = ?",
+                        "SELECT remote_chat FROM bs_personal_chats WHERE account_id = ?",
                         params![&lookup],
                     )?
                     .iter()
-                    .map(|row| Ok((row.text("remote_chat")?, row.opt_text("photo_id")?)))
-                    .collect::<DbResult<Vec<_>>>()?)
+                    .map(|row| row.text("remote_chat"))
+                    .collect::<DbResult<Vec<String>>>()?)
             })
             .await
         else {
             return;
         };
-        for (chat, photo) in chats {
+        for chat in chats {
             let Some(link) = app.personal.link(&account) else {
                 return;
             };
-            if let Some(profile) = link.profile(&chat, photo.as_deref()).await {
+            if let Some(profile) = link.profile(&chat).await {
                 apply_profile(&app, &account, &chat, profile).await;
             }
         }

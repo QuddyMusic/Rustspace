@@ -144,6 +144,60 @@ async fn telegram_proxy_unavailable_without_account() {
     );
 }
 
+/// Аватарка мостового профиля: ссылка есть, аккаунт не подключён — 503.
+#[tokio::test]
+async fn telegram_photo_proxy_unavailable_without_account() {
+    let server = start().await;
+    let (_, user) = register(&server, "quddy").await;
+    let now = bs_server::state::now_ms();
+    server
+        .state
+        .db
+        .transaction(move |tx| {
+            tx.execute(
+                "INSERT INTO bs_personal_accounts \
+                 (id, user_id, kind, remote_id, display, secret, state, created_at) \
+                 VALUES ('acc1', ?, 'telegram', '1', 'tg', 'secret', 'pending', ?)",
+                bs_server::params![&user, now],
+            )?;
+            tx.execute(
+                "INSERT INTO bs_bridge_photos \
+                 (filename, account_id, remote_chat, photo_id, created_at) \
+                 VALUES ('tgp-42-abc123def456', 'acc1', '-100123', '42', ?)",
+                bs_server::params![now],
+            )
+        })
+        .await
+        .expect("посев");
+
+    let (status, body) = server
+        .call(
+            reqwest::Method::GET,
+            "/api/uploads/tgp-42-abc123def456",
+            "",
+            None,
+        )
+        .await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (503, Some("bridge_media_unavailable"))
+    );
+
+    // Без ссылки — 404.
+    let (status, body) = server
+        .call(
+            reqwest::Method::GET,
+            "/api/uploads/tgp-42-unknown",
+            "",
+            None,
+        )
+        .await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (404, Some("file_not_found"))
+    );
+}
+
 /// Миграция: скачанные на диск файлы Telegram становятся ссылками и
 /// удаляются; повторный запуск ничего не переносит повторно.
 #[tokio::test]
