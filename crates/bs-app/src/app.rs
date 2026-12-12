@@ -51,6 +51,7 @@ impl BackspaceApp {
     pub(crate) fn new(ctx: &egui::Context, runtime: Handle) -> Self {
         let prefs = crate::prefs::load(crate::prefs::default_path());
         crate::i18n::set_language(&prefs.language);
+        crate::media_cache::init(u64::from(prefs.media_cache_mb) * 1024 * 1024);
         crate::theme::apply(ctx, &prefs.appearance);
         ctx.set_zoom_factor(prefs.scale);
         let mut bridge = Bridge::new(runtime);

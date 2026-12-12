@@ -214,6 +214,15 @@ pub(crate) struct Prefs {
     /// Папки личных бесед и выбранная вкладка.
     #[serde(default)]
     pub(crate) chat_folders: crate::screens::chat::folders::ChatFolders,
+    /// Размер кэша медиа на диске (картинки, аудио, видео), МБ;
+    /// 0 — выключен (см. [`crate::media_cache`]).
+    #[serde(default = "default_media_cache_mb")]
+    pub(crate) media_cache_mb: u32,
+}
+
+/// Размер кэша медиа по умолчанию, МБ.
+fn default_media_cache_mb() -> u32 {
+    2048
 }
 
 /// Инстанс, в который входили с этого устройства.
@@ -269,6 +278,7 @@ impl Default for Prefs {
             developer_mode: false,
             emoji_used: std::collections::BTreeMap::new(),
             chat_folders: crate::screens::chat::folders::ChatFolders::default(),
+            media_cache_mb: default_media_cache_mb(),
             recent_instances: Vec::new(),
         }
     }
@@ -285,6 +295,7 @@ impl Prefs {
         self.appearance.radius = self.appearance.radius.min(20);
         self.voice.sanitize();
         self.recent_instances.truncate(RECENT_INSTANCES);
+        self.media_cache_mb = self.media_cache_mb.min(65_536);
         // Пустой репозиторий остался от версий, где умолчания не было.
         if self.updates.repo.trim().is_empty() {
             self.updates.repo = crate::updates::default_repo();

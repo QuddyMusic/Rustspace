@@ -22,15 +22,15 @@ mod web;
 use web::Backend;
 
 /// Крупнее не проигрываем: файл целиком лежит в памяти.
-const MAX_BYTES: i64 = 300 * 1024 * 1024;
+pub(crate) const MAX_PLAY_BYTES: i64 = 300 * 1024 * 1024;
 /// Без превью сервера кадр для превью делаем сами, но только у небольших файлов.
-const MAX_THUMB_BYTES: i64 = 25 * 1024 * 1024;
+pub(crate) const MAX_THUMB_BYTES: i64 = 25 * 1024 * 1024;
 
 const EXTENSIONS: [&str; 5] = ["mp4", "m4v", "mov", "webm", "mkv"];
 
 /// Видео, которое можно проиграть прямо в ленте.
 pub(crate) fn is_video(mimetype: &str, name: &str, size: i64) -> bool {
-    if size > MAX_BYTES {
+    if size > MAX_PLAY_BYTES {
         return false;
     }
     let ext = name
@@ -348,7 +348,7 @@ mod tests {
         assert!(is_video("video/mp4", "a.bin", 10));
         assert!(is_video("application/octet-stream", "clip.MOV", 10));
         assert!(!is_video("image/png", "a.png", 10));
-        assert!(!is_video("video/mp4", "a.mp4", MAX_BYTES + 1));
+        assert!(!is_video("video/mp4", "a.mp4", MAX_PLAY_BYTES + 1));
         assert!(is_round("video_note_12.mp4"));
         assert!(!is_round("clip.mp4"));
     }

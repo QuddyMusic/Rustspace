@@ -341,12 +341,13 @@ fn spawn_job(
         BridgeRequest::Download { id, path, dest } => {
             jobs.spawn(download_job(client, id, path, dest, tx));
         }
-        BridgeRequest::Raw { tag, path } => {
+        BridgeRequest::Raw {
+            tag,
+            path,
+            max_bytes,
+        } => {
             jobs.spawn(async move {
-                let result = client
-                    .fetch_asset(&path, bs_media::Limits::default().max_input_bytes)
-                    .await
-                    .map_err(|err| err.to_string());
+                let result = raw_asset(&client, &path, max_bytes).await;
                 let _ = tx.send(BridgeResponse::Raw { tag, result });
             });
         }
@@ -609,15 +610,50 @@ async fn download_sealed(
     }
 }
 
+/// Скачивание файла как есть, через дисковый кэш медиа: видимый файл не
+/// дёргает сеть, новый сохраняется в кэш. Зашифрованные вложения не кэшируются.
+async fn raw_asset(
+    client: &bs_api::ApiClient,
+    path: &bs_api::AssetPath,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let cache_key = (crate::e2ee_files::key_for(path.as_str()).is_none())
+        .then(|| crate::media_cache::key_for(client.base(), path));
+    if let Some(key) = cache_key.as_deref()
+        && let Some(bytes) = crate::media_cache::get(key)
+    {
+        return Ok(bytes.to_vec());
+    }
+    let bytes = client
+        .fetch_asset(path, max_bytes)
+        .await
+        .map_err(|err| err.to_string())?;
+    if let Some(key) = cache_key {
+        crate::media_cache::put(key, bytes.clone());
+    }
+    Ok(bytes)
+}
+
 pub(super) async fn load_image(
     client: &bs_api::ApiClient,
     path: &bs_api::AssetPath,
 ) -> Result<bs_media::Decoded, String> {
     let limits = bs_media::Limits::default();
-    let bytes = client
-        .fetch_asset(path, limits.max_input_bytes)
-        .await
-        .map_err(|err| err.to_string())?;
+    // Дисковый кэш медиа: уже виденные картинки не дёргают сеть.
+    let cache_key = (crate::e2ee_files::key_for(path.as_str()).is_none())
+        .then(|| crate::media_cache::key_for(client.base(), path));
+    let bytes = if let Some(bytes) = cache_key.as_deref().and_then(crate::media_cache::get) {
+        bytes.to_vec()
+    } else {
+        let bytes = client
+            .fetch_asset(path, limits.max_input_bytes)
+            .await
+            .map_err(|err| err.to_string())?;
+        if let Some(key) = cache_key {
+            crate::media_cache::put(key, bytes.clone());
+        }
+        bytes
+    };
     // Вложение зашифрованной переписки — расшифровать перед показом.
     let bytes = crate::e2ee_files::reveal(path.as_str(), bytes)?;
     // Декодирование грузит процессор — уводим его с рабочих потоков сети.

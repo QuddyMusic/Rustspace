@@ -58,6 +58,7 @@ mod local_llm;
 mod logic;
 mod markdown;
 mod media;
+mod media_cache;
 mod notify;
 mod offline_mt;
 mod player;

@@ -205,6 +205,20 @@ impl ImageHub {
         let Some(key) = self.resolve(value) else {
             return false;
         };
+        let max_bytes = match purpose {
+            RawPurpose::Video(_) => {
+                usize::try_from(crate::vplayer::MAX_PLAY_BYTES).unwrap_or(usize::MAX)
+            }
+            RawPurpose::Audio(_) => {
+                usize::try_from(crate::player::MAX_PLAY_BYTES).unwrap_or(usize::MAX)
+            }
+            RawPurpose::VideoThumb(_) => {
+                usize::try_from(crate::vplayer::MAX_THUMB_BYTES).unwrap_or(usize::MAX)
+            }
+            RawPurpose::Copy | RawPurpose::Sticker(_) => {
+                bs_media::Limits::default().max_input_bytes
+            }
+        };
         let mut inner = self.lock();
         inner.next_tag += 1;
         let tag = inner.next_tag;
@@ -216,6 +230,7 @@ impl ImageHub {
                 tx.send(BridgeRequest::Raw {
                     tag,
                     path: key.1.clone(),
+                    max_bytes,
                 })
                 .is_ok()
             });

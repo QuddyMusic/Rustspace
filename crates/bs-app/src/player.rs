@@ -27,7 +27,7 @@ mod none;
 use none::Backend;
 
 /// Крупнее не проигрываем: файл целиком лежит в памяти.
-const MAX_BYTES: i64 = 200 * 1024 * 1024;
+pub(crate) const MAX_PLAY_BYTES: i64 = 200 * 1024 * 1024;
 
 /// Расширения, которые узнаём, даже если сервер не знает тип файла.
 const EXTENSIONS: [&str; 10] = [
@@ -36,7 +36,7 @@ const EXTENSIONS: [&str; 10] = [
 
 /// Можно ли проиграть вложение прямо в ленте.
 pub(crate) fn is_playable(mimetype: &str, name: &str, size: i64) -> bool {
-    if size > MAX_BYTES {
+    if size > MAX_PLAY_BYTES {
         return false;
     }
     let ext = extension(name);
@@ -264,7 +264,7 @@ mod tests {
         assert!(is_playable("audio/x-wav", "a.bin", 10));
         assert!(is_playable("application/octet-stream", "Voice.OPUS", 10));
         assert!(!is_playable("application/pdf", "a.pdf", 10));
-        assert!(!is_playable("audio/flac", "a.flac", MAX_BYTES + 1));
+        assert!(!is_playable("audio/flac", "a.flac", MAX_PLAY_BYTES + 1));
     }
 
     #[test]

@@ -357,6 +357,8 @@ pub(crate) enum SettingsSection {
     Appearance,
     /// Голос и видео.
     Voice,
+    /// Локальный кэш медиа на устройстве.
+    Media,
     /// Горячие клавиши.
     Hotkeys,
     /// Системные уведомления.
@@ -403,6 +405,7 @@ impl SettingsSection {
             Self::Account => tr("Аккаунт"),
             Self::Appearance => tr("Внешний вид"),
             Self::Voice => tr("Голос и видео"),
+            Self::Media => tr("Медиа"),
             Self::Hotkeys => tr("Горячие клавиши"),
             Self::Notifications => tr("Уведомления"),
             Self::Language => tr("Язык"),
@@ -825,6 +828,7 @@ fn settings_nav(
                     SettingsSection::Account,
                     SettingsSection::Appearance,
                     SettingsSection::Voice,
+                    SettingsSection::Media,
                     SettingsSection::Privacy,
                     SettingsSection::Activity,
                     SettingsSection::Bridges,
@@ -957,6 +961,7 @@ fn section_content(
         SettingsSection::Account => account(ui, state, me, bridge),
         SettingsSection::Appearance => super::appearance::page(ui, &mut state.appearance),
         SettingsSection::Voice => voice_settings(ui, state, bridge, voice),
+        SettingsSection::Media => super::settings_media::page(ui),
         SettingsSection::Hotkeys => super::settings_app::hotkeys(ui, &mut state.hotkeys),
         SettingsSection::Notifications => super::settings_app::notifications(ui),
         SettingsSection::Language => super::settings_app::language(ui),

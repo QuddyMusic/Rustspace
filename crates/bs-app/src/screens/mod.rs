@@ -30,6 +30,7 @@ pub(crate) mod search_panel;
 pub(crate) mod settings_app;
 pub(crate) mod settings_extra;
 pub(crate) mod settings_invites;
+pub(crate) mod settings_media;
 pub(crate) mod settings_more;
 pub(crate) mod settings_server;
 pub(crate) mod space_dialogs;
